@@ -10,8 +10,17 @@ extern kmain
 extern isr_exception_handler
 extern pit_irq_handler
 extern kbd_irq_handler
+extern __bss_start
+extern __bss_end
 
 _start:
+    cld
+    mov edi, __bss_start
+    mov ecx, __bss_end
+    sub ecx, edi
+    shr ecx, 2
+    xor eax, eax
+    rep stosd
     call kmain
 .hang:
     cli
@@ -74,6 +83,7 @@ ISR_NOERR 31
 
 isr_common_stub:
     pusha
+    cld
     push esp
     call isr_exception_handler
     add esp, 4
@@ -83,12 +93,14 @@ isr_common_stub:
 
 irq0_pit_stub:
     pusha
+    cld
     call pit_irq_handler
     popa
     iretd
 
 irq1_kbd_stub:
     pusha
+    cld
     call kbd_irq_handler
     popa
     iretd

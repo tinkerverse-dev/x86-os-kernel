@@ -15,7 +15,7 @@ A freestanding 32-bit x86 bootloader and protected-mode kernel written in NASM a
                                      v
 +-------------------------------------------------------------------------+
 | 32-bit Kernel Entry (kernel/entry.asm @ 0x8000)                         |
-|  - Calls kmain(), provides LIDT helper                                  |
+|  - Zeroes .bss, calls kmain(), provides LIDT helper                     |
 |  - 32 CPU exception stubs (vectors 0..31, error-code normalized)        |
 |  - Hardware IRQ stubs: IRQ0 (PIT -> INT 32), IRQ1 (PS/2 KBD -> INT 33)  |
 +------------------------------------+------------------------------------+
@@ -61,13 +61,14 @@ make test-qemu
 make clean
 ```
 
-`tests/verify_qemu.py` boots the generated raw disk image twice under `qemu-system-x86_64` (`-m 64M` and `-m 32M`). For each run it validates the CPUID string, E820 entry parsing and RAM scaling, frame allocator alignment and out-of-bounds guards, software breakpoint exception handling (`int $0x03`), 100 Hz PIT timer interrupts, and real PS/2 keyboard IRQ1 input injected over the QEMU monitor (`sendkey`, including Shift and Backspace).
+`tests/verify_qemu.py` boots the generated raw disk image three times under `qemu-system-x86_64` (`-m 64M`, `-m 32M`, and a `#GP` fault test). Across the runs it validates VGA scrolling at `0xB8000`, CPUID probing, E820 entry parsing and RAM scaling, frame allocator alignment and out-of-bounds guards, software breakpoint trapping (`int $0x03`), hardware error-code exception dispatch (`#GP` vector 13 with `err=0x00000028`), 100 Hz PIT timer interrupts, and PS/2 keyboard IRQ1 input injected over the QEMU monitor (`sendkey`, including Shift, Backspace, and `0xE0`-prefixed extended scancodes).
 
 ### Sample Verification Output
 
 ```text
 === QEMU 64M Boot Output ===
 X86_KERNEL_START
+VGA_SCROLL_OK
 CPUID=AuthenticAMD
 E820_ENTRIES=7
 E820[0] base=0x0000000000000000 len=0x000000000009FC00 type=1
@@ -83,10 +84,12 @@ FRAME_GUARD_OK
 EXC_BP_OK vec=3 eip=0x00009337
 PIT_TICKS=5
 KBD_READY
-KBD_IRQ_COUNT=15
+KBD_IRQ_COUNT=23
 KBD_LINE=okA1
 KERNEL_BOOT_PASS
-x86-os-kernel: 2/2 QEMU verification suites passed (64M=65023KB, 32M=32255KB)
+...
+KERNEL_PANIC vec=13 err=0x00000028 eip=0x00009B28
+x86-os-kernel: 3/3 QEMU verification suites passed (64M=65023KB, 32M=32255KB, #GP err=0x28)
 ```
 
 ## Design Trade-offs

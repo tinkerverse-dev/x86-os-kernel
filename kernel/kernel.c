@@ -61,7 +61,8 @@ static IdtEntry idt[256];
 static volatile uint32_t pit_ticks = 0U;
 static volatile uint32_t bp_exceptions = 0U;
 static volatile uint32_t kbd_irq_count = 0U;
-static volatile uint8_t kbd_shift = 0U;
+static volatile uint8_t kbd_shift_mask = 0U;
+static volatile uint8_t kbd_e0_prefix = 0U;
 static volatile char kbd_ring[KBD_RING_SIZE];
 static volatile uint32_t kbd_head = 0U;
 static volatile uint32_t kbd_tail = 0U;
@@ -93,6 +94,17 @@ static inline uint8_t inb(uint16_t port) {
     uint8_t ret;
     __asm__ volatile("inb %1, %0" : "=a"(ret) : "Nd"(port));
     return ret;
+}
+
+static int str_eq(const char *a, const char *b) {
+    size_t i = 0U;
+    while (a[i] != '\0' && b[i] != '\0') {
+        if (a[i] != b[i]) {
+            return 0;
+        }
+        i++;
+    }
+    return a[i] == b[i];
 }
 
 static void serial_init(void) {
@@ -207,6 +219,25 @@ static void vga_puts(const char *s) {
     }
 }
 
+static int vga_self_test_scroll(void) {
+    volatile uint16_t *vga = (volatile uint16_t *)VGA_BASE;
+    vga_clear();
+    vga_puts("ROW0\n");
+    vga_puts("ROW1\n");
+    for (size_t r = 2U; r < VGA_ROWS; r++) {
+        vga_putc('\n');
+    }
+    /* After 25 newlines, ROW1 must have scrolled up into row 0 and last row is blank */
+    int scrolled_ok =
+        (vga[0] == (uint16_t)(0x0F00U | (uint8_t)'R')) &&
+        (vga[3] == (uint16_t)(0x0F00U | (uint8_t)'1')) &&
+        (vga[(VGA_ROWS - 1U) * VGA_COLS] == (uint16_t)0x0F20U) &&
+        (vga_row == VGA_ROWS - 1U);
+    vga_clear();
+    vga_puts("TinkerVerse x86 Kernel Booted\n");
+    return scrolled_ok && (vga[0] == (uint16_t)(0x0F00U | (uint8_t)'T'));
+}
+
 static void parse_e820_memory_map(void) {
     uint32_t count = *(const volatile uint32_t *)E820_COUNT_ADDR;
     if (count > E820_MAX_ENTRIES) {
@@ -239,9 +270,11 @@ static void parse_e820_memory_map(void) {
         serial_puts("\n");
 
         if (type == E820_TYPE_USABLE) {
-            usable_bytes += len;
+            if (len <= UINT64_MAX - usable_bytes) {
+                usable_bytes += len;
+            }
             if (base < 0x100000000ULL) {
-                uint64_t end = base + len;
+                uint64_t end = (len > UINT64_MAX - base) ? UINT64_MAX : (base + len);
                 if (end > 0xFFFFF000ULL) {
                     end = 0xFFFFF000ULL;
                 }
@@ -353,12 +386,33 @@ void kbd_irq_handler(void) {
     uint8_t sc = inb(KBD_DATA_PORT);
     kbd_irq_count++;
 
-    if (sc == 0x2AU || sc == 0x36U) {
-        kbd_shift = 1U;
-    } else if (sc == 0xAAU || sc == 0xB6U) {
-        kbd_shift = 0U;
+    if (sc == 0xE0U) {
+        kbd_e0_prefix = 1U;
+        outb(0x20U, 0x20U);
+        return;
+    }
+
+    if (kbd_e0_prefix != 0U) {
+        kbd_e0_prefix = 0U;
+        if (sc == 0x1CU) {
+            kbd_ring_push('\n');
+        } else if (sc == 0x35U) {
+            kbd_ring_push('/');
+        }
+        outb(0x20U, 0x20U);
+        return;
+    }
+
+    if (sc == 0x2AU) {
+        kbd_shift_mask |= 0x01U;
+    } else if (sc == 0x36U) {
+        kbd_shift_mask |= 0x02U;
+    } else if (sc == 0xAAU) {
+        kbd_shift_mask &= (uint8_t)~0x01U;
+    } else if (sc == 0xB6U) {
+        kbd_shift_mask &= (uint8_t)~0x02U;
     } else if ((sc & 0x80U) == 0U && sc < 128U) {
-        char ch = (kbd_shift != 0U) ? scancode_shift[sc] : scancode_normal[sc];
+        char ch = (kbd_shift_mask != 0U) ? scancode_shift[sc] : scancode_normal[sc];
         if (ch != 0) {
             kbd_ring_push(ch);
         }
@@ -372,20 +426,33 @@ static void kbd_drain_controller(void) {
     }
 }
 
+static void store_u32_chars(char *dst, uint32_t reg) {
+    dst[0] = (char)(reg & 0xFFU);
+    dst[1] = (char)((reg >> 8) & 0xFFU);
+    dst[2] = (char)((reg >> 16) & 0xFFU);
+    dst[3] = (char)((reg >> 24) & 0xFFU);
+}
+
 static void read_cpuid_vendor(char out[13]) {
     uint32_t eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
     __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0));
-    ((uint32_t *)out)[0] = ebx;
-    ((uint32_t *)out)[1] = edx;
-    ((uint32_t *)out)[2] = ecx;
+    store_u32_chars(out + 0, ebx);
+    store_u32_chars(out + 4, edx);
+    store_u32_chars(out + 8, ecx);
     out[12] = '\0';
+}
+
+static void trigger_gp_fault(void) {
+    /* Load out-of-range GDT selector 0x28 into FS to trigger #GP (vec=13, err=0x28) */
+    __asm__ volatile("mov $0x28, %%ax; mov %%ax, %%fs" : : : "eax");
 }
 
 void kmain(void) {
     serial_init();
-    vga_clear();
-    vga_puts("TinkerVerse x86 Kernel Booted\n");
     serial_puts("X86_KERNEL_START\n");
+    if (vga_self_test_scroll()) {
+        serial_puts("VGA_SCROLL_OK\n");
+    }
 
     char vendor[13];
     read_cpuid_vendor(vendor);
@@ -464,6 +531,10 @@ void kmain(void) {
             line[len++] = ch;
             vga_putc(ch);
         }
+    }
+
+    if (str_eq(line, "gp")) {
+        trigger_gp_fault();
     }
 
     serial_puts("KBD_IRQ_COUNT=");

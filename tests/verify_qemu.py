@@ -8,7 +8,13 @@ import threading
 import time
 
 
-def run_boot_case(img: str, mem_mb: int, keys: list[str], expected_line: str) -> dict[str, int]:
+def run_boot_case(
+    img: str,
+    mem_mb: int,
+    keys: list[str],
+    expected_line: str | None = None,
+    expect_panic: str | None = None,
+) -> dict[str, int]:
     sock_dir = tempfile.mkdtemp(prefix="x86mon_")
     sock_path = os.path.join(sock_dir, "m.sock")
     cmd = [
@@ -65,9 +71,9 @@ def run_boot_case(img: str, mem_mb: int, keys: list[str], expected_line: str) ->
             time.sleep(0.1)
             for k in keys:
                 mon.sendall(f"sendkey {k}\n".encode("ascii"))
-                time.sleep(0.06)
+                time.sleep(0.08)
 
-        assert done.wait(timeout=15.0), f"Timed out waiting for KERNEL_BOOT_PASS ({mem_mb}M). Output:\n" + "\n".join(lines)
+        assert done.wait(timeout=15.0), f"Timed out waiting for completion ({mem_mb}M). Output:\n" + "\n".join(lines)
     finally:
         proc.terminate()
         try:
@@ -81,11 +87,13 @@ def run_boot_case(img: str, mem_mb: int, keys: list[str], expected_line: str) ->
             os.rmdir(sock_dir)
 
     joined = "\n".join(lines)
-    print(f"=== QEMU {mem_mb}M Boot Output ===")
+    tag = "GP Fault" if expect_panic else f"{mem_mb}M Boot"
+    print(f"=== QEMU {tag} Output ===")
     print(joined)
 
     for required in (
         "X86_KERNEL_START",
+        "VGA_SCROLL_OK",
         "CPUID=",
         "E820_ENTRIES=",
         "E820_USABLE_KB=",
@@ -94,10 +102,17 @@ def run_boot_case(img: str, mem_mb: int, keys: list[str], expected_line: str) ->
         "EXC_BP_OK vec=3",
         "PIT_TICKS=5",
         "KBD_READY",
-        f"KBD_LINE={expected_line}",
-        "KERNEL_BOOT_PASS",
     ):
-        assert required in joined, f"Missing expected marker ({mem_mb}M): {required}"
+        assert required in joined, f"Missing expected marker ({tag}): {required}"
+
+    if expect_panic is not None:
+        assert expect_panic in joined, f"Expected panic marker '{expect_panic}' in:\n{joined}"
+        assert "KERNEL_BOOT_PASS" not in joined, "Panic case must halt instead of continuing"
+        return {"e820_entries": 0, "usable_kb": 0, "kbd_irqs": 0}
+
+    assert expected_line is not None
+    assert f"KBD_LINE={expected_line}" in joined, f"Missing expected KBD_LINE={expected_line}:\n{joined}"
+    assert "KERNEL_BOOT_PASS" in joined, f"Missing KERNEL_BOOT_PASS:\n{joined}"
 
     m_entries = re.search(r"E820_ENTRIES=(\d+)", joined)
     m_usable = re.search(r"E820_USABLE_KB=(\d+)", joined)
@@ -115,22 +130,31 @@ def run_boot_case(img: str, mem_mb: int, keys: list[str], expected_line: str) ->
 
 def main() -> int:
     img = sys.argv[1] if len(sys.argv) > 1 else "build/os-image.bin"
+    # Case 1: 64M boot + Shift + Backspace + PrintScreen (0xE0 prefix must not leak '*')
     res64 = run_boot_case(
         img,
         mem_mb=64,
-        keys=["o", "k", "x", "backspace", "shift-a", "1", "ret"],
+        keys=["o", "k", "x", "backspace", "print", "shift-a", "1", "ret"],
         expected_line="okA1",
     )
+    # Case 2: 32M boot + verify E820 RAM scaling + keypad Enter (0xE0 0x1C)
     res32 = run_boot_case(
         img,
         mem_mb=32,
-        keys=["g", "o", "ret"],
+        keys=["g", "o", "kp_enter"],
         expected_line="go",
     )
     assert res64["usable_kb"] > res32["usable_kb"] + 20000, (
         f"E820 usable RAM did not scale with QEMU -m flag: 64M={res64['usable_kb']}KB vs 32M={res32['usable_kb']}KB"
     )
-    print(f"x86-os-kernel: 2/2 QEMU verification suites passed (64M={res64['usable_kb']}KB, 32M={res32['usable_kb']}KB)")
+    # Case 3: Hardware error-code exception (#GP vec=13 err=0x00000028)
+    run_boot_case(
+        img,
+        mem_mb=32,
+        keys=["g", "p", "ret"],
+        expect_panic="KERNEL_PANIC vec=13 err=0x00000028",
+    )
+    print(f"x86-os-kernel: 3/3 QEMU verification suites passed (64M={res64['usable_kb']}KB, 32M={res32['usable_kb']}KB, #GP err=0x28)")
     return 0
 
 
