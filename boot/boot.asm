@@ -17,7 +17,7 @@ start:
     int 0x13
     jc .try_again
 
-    mov ax, 0x0218          ; AH=02 read sectors, AL=24 sectors (12 KiB)
+    mov ax, 0x0220          ; AH=02 read sectors, AL=32 sectors (16 KiB)
     mov cx, 0x0002          ; Cylinder 0, Sector 2
     xor dh, dh              ; Head 0
     mov dl, [boot_drive]
@@ -31,6 +31,39 @@ start:
     jmp .halt
 
 .disk_ok:
+    ; Probe BIOS E820 physical memory map into 0x0500 (count) + 0x0504 (entries)
+    xor ebx, ebx
+    xor bp, bp
+    mov di, 0x0504
+.e820_loop:
+    mov dword [es:di + 20], 1
+    mov eax, 0x0000E820
+    mov edx, 0x534D4150     ; 'SMAP'
+    mov ecx, 24
+    int 0x15
+    jc .e820_done
+    cmp eax, 0x534D4150
+    jne .e820_done
+    jcxz .e820_skip
+    cmp cl, 20
+    jbe .e820_check_len
+    test byte [es:di + 20], 1
+    jz .e820_skip
+.e820_check_len:
+    mov eax, [es:di + 8]
+    or eax, [es:di + 12]
+    jz .e820_skip
+    inc bp
+    add di, 24
+    cmp bp, 32
+    jae .e820_done
+.e820_skip:
+    test ebx, ebx
+    jnz .e820_loop
+.e820_done:
+    movzx eax, bp
+    mov [0x0500], eax
+
     ; Fast A20 gate
     in al, 0x92
     or al, 0x02

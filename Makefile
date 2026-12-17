@@ -29,7 +29,7 @@ build/kernel.bin: build/kernel.elf
 	$(OBJCOPY) -O binary build/kernel.elf build/kernel.bin
 
 build/os-image.bin: build/boot.bin build/kernel.bin
-	$(PYTHON) -c "import pathlib, sys; b = pathlib.Path('build/boot.bin').read_bytes(); k = pathlib.Path('build/kernel.bin').read_bytes(); assert len(b) == 512 and len(k) <= 24 * 512, f'boot={len(b)} kern={len(k)}'; img = (b + k).ljust(64 * 512, b'\x00'); pathlib.Path('build/os-image.bin').write_bytes(img)"
+	$(PYTHON) -c "import pathlib; b = pathlib.Path('build/boot.bin').read_bytes(); k = pathlib.Path('build/kernel.bin').read_bytes(); assert len(b) == 512 and len(k) <= 32 * 512, f'boot={len(b)} kern={len(k)}'; img = (b + k).ljust(64 * 512, b'\x00'); pathlib.Path('build/os-image.bin').write_bytes(img)"
 
 test-qemu: build/os-image.bin
 	$(PYTHON) tests/verify_qemu.py build/os-image.bin
