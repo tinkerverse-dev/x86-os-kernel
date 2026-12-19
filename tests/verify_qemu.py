@@ -6,14 +6,15 @@ import sys
 import tempfile
 import threading
 import time
+from typing import Optional
 
 
 def run_boot_case(
     img: str,
     mem_mb: int,
     keys: list[str],
-    expected_line: str | None = None,
-    expect_panic: str | None = None,
+    expected_line: Optional[str] = None,
+    expect_panic: Optional[str] = None,
 ) -> dict[str, int]:
     sock_dir = tempfile.mkdtemp(prefix="x86mon_")
     sock_path = os.path.join(sock_dir, "m.sock")
