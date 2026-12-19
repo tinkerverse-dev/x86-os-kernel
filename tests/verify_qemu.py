@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import re
 import socket
@@ -35,6 +37,7 @@ def run_boot_case(
     ]
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -82,6 +85,9 @@ def run_boot_case(
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+        th.join(timeout=2.0)
+        if proc.stdout is not None:
+            proc.stdout.close()
         if os.path.exists(sock_path):
             os.unlink(sock_path)
         if os.path.isdir(sock_dir):
