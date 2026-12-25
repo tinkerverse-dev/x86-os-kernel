@@ -11,6 +11,55 @@ import time
 from typing import Optional
 
 
+def _connect_monitor(
+    sock_path: str,
+    proc: subprocess.Popen[str],
+    timeout: float = 10.0,
+) -> socket.socket:
+    """Connect to the QEMU HMP Unix socket with bounded retry/backoff."""
+    deadline = time.monotonic() + timeout
+    delay = 0.02
+    last_err: Optional[OSError] = None
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(
+                f"QEMU exited early (rc={proc.returncode}) before monitor socket became ready"
+            )
+        if os.path.exists(sock_path):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(5.0)
+                sock.connect(sock_path)
+                return sock
+            except OSError as exc:
+                sock.close()
+                last_err = exc
+        time.sleep(delay)
+        delay = min(delay * 1.5, 0.2)
+    raise TimeoutError(
+        f"Timed out connecting to QEMU monitor socket {sock_path}: {last_err}"
+    )
+
+
+def _drain_prompt(mon: socket.socket, timeout: float = 5.0) -> bytes:
+    """Read HMP output until QEMU displays the '(qemu) ' prompt or times out."""
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+    while time.monotonic() < deadline:
+        remaining = max(0.05, deadline - time.monotonic())
+        mon.settimeout(remaining)
+        try:
+            chunk = mon.recv(4096)
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if b"(qemu) " in buf:
+            break
+    return bytes(buf)
+
+
 def run_boot_case(
     img: str,
     mem_mb: int,
@@ -45,14 +94,20 @@ def run_boot_case(
     )
 
     lines: list[str] = []
+    lines_lock = threading.Lock()
     kbd_ready = threading.Event()
     done = threading.Event()
+
+    def snapshot_output() -> str:
+        with lines_lock:
+            return "\n".join(lines)
 
     def reader() -> None:
         assert proc.stdout is not None
         for line in proc.stdout:
             clean = line.rstrip("\r\n")
-            lines.append(clean)
+            with lines_lock:
+                lines.append(clean)
             if clean == "KBD_READY":
                 kbd_ready.set()
             if "KERNEL_BOOT_PASS" in clean or "KERNEL_PANIC" in clean:
@@ -63,21 +118,23 @@ def run_boot_case(
     th.start()
 
     try:
-        assert kbd_ready.wait(timeout=15.0), f"Timed out waiting for KBD_READY ({mem_mb}M). Output:\n" + "\n".join(lines)
+        assert kbd_ready.wait(timeout=30.0), (
+            f"Timed out waiting for KBD_READY ({mem_mb}M). Output:\n" + snapshot_output()
+        )
 
-        deadline = time.time() + 5.0
-        while not os.path.exists(sock_path) and time.time() < deadline:
-            time.sleep(0.05)
-
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as mon:
-            mon.settimeout(5.0)
-            mon.connect(sock_path)
-            time.sleep(0.1)
+        with _connect_monitor(sock_path, proc, timeout=10.0) as mon:
+            _drain_prompt(mon, timeout=5.0)
             for k in keys:
-                mon.sendall(f"sendkey {k}\n".encode("ascii"))
-                time.sleep(0.08)
+                if done.is_set() or proc.poll() is not None:
+                    break
+                mon.sendall(f"sendkey {k} 50\n".encode("ascii"))
+                _drain_prompt(mon, timeout=5.0)
+                if done.wait(timeout=0.12):
+                    break
 
-        assert done.wait(timeout=15.0), f"Timed out waiting for completion ({mem_mb}M). Output:\n" + "\n".join(lines)
+        assert done.wait(timeout=30.0), (
+            f"Timed out waiting for completion ({mem_mb}M). Output:\n" + snapshot_output()
+        )
     finally:
         proc.terminate()
         try:
@@ -93,7 +150,7 @@ def run_boot_case(
         if os.path.isdir(sock_dir):
             os.rmdir(sock_dir)
 
-    joined = "\n".join(lines)
+    joined = snapshot_output()
     tag = "GP Fault" if expect_panic else f"{mem_mb}M Boot"
     print(f"=== QEMU {tag} Output ===")
     print(joined)
