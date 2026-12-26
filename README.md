@@ -1,5 +1,8 @@
 # x86-os-kernel
 
+[![CI](https://github.com/tinkerverse-dev/x86-os-kernel/actions/workflows/ci.yml/badge.svg)](https://github.com/tinkerverse-dev/x86-os-kernel/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A freestanding 32-bit x86 bootloader and protected-mode kernel written in NASM assembly and C11. It boots from a 512-byte Master Boot Record, queries the physical memory map through BIOS `INT 0x15` (`E820`), transitions from 16-bit real mode into 32-bit flat protected mode, installs a 256-entry Interrupt Descriptor Table, and drives the 8259 PIC, 8253 PIT, PS/2 keyboard controller, VGA text buffer, and COM1 serial port.
 
 ## Architecture
